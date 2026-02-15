@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+
+# Environment & Credentials (sensitive)
+.env
+credentials.json
+
+# Chrome browser profiles (session data)
+chrome_profile/
+chrome_profile_*/
+
+# Logs
+*.log
+logs/
+
+# Output data (generated)
+output/
+
+# Runtime data files
+crawledLink.txt
+discoveredApp.json
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db

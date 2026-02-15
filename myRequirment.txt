@@ -1,0 +1,57 @@
+make a app to crawl https://zapier.com/
+use venv to maintain.
+
+make on base dir:
+1 websitenameCrawler.py,
+crawledLink.txt,
+discoverdApp.json
+1 output folder.
+
+Destination Google sheet:
+google sheet id: https://docs.google.com/spreadsheets/d/11dJOuTBNW3LhhqjDvV_YLu8a-dp9UL0qBhXZwTrfmBw/edit?gid=2032813412#gid=2032813412
+sheet name: "zapier"
+
+it will be in 2 phase. 1 discovery phase, 2 crawling phase.
+
+discovery phase:
+it will clear discoverdapp.json to add fresh discoverd apps.
+it will visit the website hpme page and will discover the app to crawl.
+and will save to discoverdapp.json but before saving it will check the crawledLink.txt.
+if there is link available in crawledLink.txt
+than don't add the appdetail in discoverdapp.json file. 
+after reaching the target count it will call crawling phase.
+
+crawling phase:
+crawling will check if there is any app in discovered_apps.json,
+with crawled = false,
+than strart crawling app which have crawled = false.
+it will crawl in batch of 10.
+if there is no app found with crawled = false than call discovery phase.
+every batch completion will save data in output folder, googlesheet,
+save link in crawledLink.txt, update crawled = true in discoverdApp.json.
+
+
+
+use a browser with undetected chromium to avoid bot detection.
+keep respected cooldown be polite.
+open wesite.
+gather all available values and save.
+
+
+
+solution: when there is no app to crawl in discoverdapp.json than discovery will satrt and will gather the app data point duplication will check here if the discoverd app is available in: D:\001\Web-crowler\google_workspaceCrawler\crawledLink.txt this file than dont store the app data in discoveredapp.json. here main duplicate will filter.
+
+note: now we have unique discoverd app in discoverdapp.json ready to crawling. 
+
+there is 4 actions to make after a batch completes.
+1. save in output folder.
+2. save in googlesheet.
+3. update link in D:\001\Web-crowler\google_workspaceCrawler\crawledLink.txt
+4. update satus as crawled.
+all app data of batch will be save at once when a batch complets.
+
+if in a batch may be there 1-2 app got failed crawling than skip that app for later batching process and append data of batch only which app got crawled succesfully.
+
+this will automaticlly will stay consistance.
+
+if any confusion than ask me doubt.

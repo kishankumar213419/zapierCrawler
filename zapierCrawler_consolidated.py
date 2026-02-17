@@ -824,139 +824,153 @@ class UnifiedCrawlPhase:
             self.discovered_apps = self.file_manager.load_discovered_apps()
             crawled_links = self.file_manager.load_crawled_links()
             
-            # Count only uncrawled apps in discoveredApp.json
-            uncrawled_in_json = [a for a in self.discovered_apps if not a.get('crawled', False)]
-            logger.info(f"Loaded {len(self.discovered_apps)} existing apps ({len(uncrawled_in_json)} uncrawled), "
-                        f"{len(crawled_links)} previously crawled in crawledLink.txt")
-            
-            # If we already have enough uncrawled apps, no need to discover more
-            if len(uncrawled_in_json) >= self.target_count:
-                logger.info(f"✓ Already have {len(uncrawled_in_json)} uncrawled apps (target: {self.target_count})")
-                return True
-            
-            self.delay.wait()
-            if not self.browser.get_page(self.ZAPIER_HOME):
-                logger.error("Failed to load Zapier homepage")
+            try:
+                logger.info(f"Target: {self.target_count} NEW apps to crawl")
+                self.discovered_apps = self.file_manager.load_discovered_apps()
+                crawled_links = self.file_manager.load_crawled_links()
+
+                # Count only uncrawled apps in discoveredApp.json
+                uncrawled_in_json = [a for a in self.discovered_apps if not a.get('crawled', False)]
+                logger.info(f"Loaded {len(self.discovered_apps)} existing apps ({len(uncrawled_in_json)} uncrawled), "
+                            f"{len(crawled_links)} previously crawled in crawledLink.txt")
+
+                # Helper to normalize URLs
+                def normalize_url(url):
+                    if not url:
+                        return ''
+                    url = url.strip().rstrip('/')
+                    if url.startswith('http://'):
+                        url = 'https://' + url[7:]
+                    return url.lower()
+
+                # === CATEGORY-BASED DISCOVERY FIRST ===
+                logger.info("🗂️ Starting category-based discovery FIRST...")
+                existing_urls_normalized = {normalize_url(a['app_url']) for a in self.discovered_apps}
+                category_apps = self._discover_from_categories(crawled_links, existing_urls_normalized)
+                logger.info(f"✓ Category discovery found {len(category_apps)} additional apps")
+
+                uncrawled_final = len([a for a in self.discovered_apps if not a.get('crawled', False)])
+
+                # If we still don't have enough, fallback to homepage discovery
+                if uncrawled_final < self.target_count:
+                    logger.info(f"\n⚠️ Category discovery only found {uncrawled_final} new apps (target: {self.target_count})")
+                    logger.info("🏠 Falling back to homepage discovery...")
+
+                    # Helper to count NEW apps (not in crawledLink.txt and not in discoveredApp.json)
+                    def count_new_apps(app_links_list):
+                        crawled_normalized = {normalize_url(u) for u in crawled_links}
+                        existing_normalized = {normalize_url(a['app_url']) for a in self.discovered_apps}
+                        new_count = 0
+                        for url, name in app_links_list:
+                            url_normalized = normalize_url(url)
+                            if url_normalized not in crawled_normalized and url_normalized not in existing_normalized:
+                                new_count += 1
+                        return new_count
+
+                    # Keep clicking 'Load more' until we find enough NEW apps or no more button
+                    click_count = 0
+                    max_clicks = 100  # Safety limit
+                    while click_count < max_clicks:
+                        # Check for shutdown request
+                        if _shutdown_requested:
+                            logger.warning("Shutdown requested, stopping discovery...")
+                            break
+
+                        app_links = self._extract_app_links()
+                        new_apps_available = count_new_apps(app_links)
+                        total_needed = self.target_count - len([a for a in self.discovered_apps if not a.get('crawled', False)])
+
+                        logger.info(f"Found {len(app_links)} total apps, {new_apps_available} NEW (need {total_needed} more)")
+
+                        # Check if we have enough NEW apps
+                        if new_apps_available >= total_needed:
+                            logger.info(f"✓ Found enough NEW apps ({new_apps_available} >= {total_needed})")
+                            break
+
+                        # Try to load more
+                        try:
+                            load_more_locator = self.browser.page.locator("//button[.//span[contains(text(), 'Load more')]]").first
+                            if not load_more_locator or not load_more_locator.is_visible():
+                                logger.info("✓ No more 'Load more' button found - reached end of available apps")
+                                break
+
+                            click_count += 1
+                            logger.info(f"📌 Clicking 'Load more' (click #{click_count}) to find more NEW apps...")
+                            load_more_locator.scroll_into_view_if_needed()
+                            load_more_locator.click()
+                            self.browser.page.wait_for_load_state("networkidle", timeout=10000)
+                            time.sleep(1)
+                            self.browser.scroll_to_bottom(pause_time=0.5)
+                        except Exception as e:
+                            logger.warning(f"Load more failed: {e}")
+                            break
+
+                    # After all apps are loaded, extract and add NEW apps to discovered_apps
+                    app_links = self._extract_app_links()
+                    logger.info(f"Found {len(app_links)} total app links on homepage (final)")
+
+                    # === DUPLICATE FILTERING ===
+                    # Create normalized URL sets for efficient lookup (reusing normalize_url from above)
+                    crawled_links_normalized = {normalize_url(u) for u in crawled_links}
+                    existing_urls_normalized = {normalize_url(a['app_url']) for a in self.discovered_apps}
+
+                    new_apps_count = 0
+                    skipped_crawled = 0
+                    skipped_discovered = 0
+
+                    logger.info("🔍 Filtering duplicates...")
+
+                    for app_url, app_name in app_links:
+                        app_url_normalized = normalize_url(app_url)
+
+                        # Check 1: Skip if already in crawledLink.txt (main duplicate filter)
+                        if app_url_normalized in crawled_links_normalized:
+                            skipped_crawled += 1
+                            continue
+
+                        # Check 2: Skip if already in discoveredApp.json
+                        if app_url_normalized in existing_urls_normalized:
+                            skipped_discovered += 1
+                            continue
+
+                        # This is a NEW unique app - add to discoveredApp.json
+                        app_data = {
+                            'app_name': app_name,
+                            'app_url': app_url,
+                            'discovered_at': datetime.now().isoformat(),
+                            'crawled': False,
+                            'last_crawl_attempt': None,
+                            'crawl_error': None
+                        }
+                        self.discovered_apps.append(app_data)
+                        existing_urls_normalized.add(app_url_normalized)  # Add to set to prevent duplicates within this batch
+                        new_apps_count += 1
+                        logger.info(f"  → Added NEW: {app_name}")
+
+                        # Stop when we have enough uncrawled apps total
+                        uncrawled_total = len([a for a in self.discovered_apps if not a.get('crawled', False)])
+                        if uncrawled_total >= self.target_count:
+                            logger.info(f"✓ Reached target: {uncrawled_total} uncrawled apps")
+                            break
+
+                    # Log filtering statistics
+                    logger.info(f"📊 Duplicate filtering stats:")
+                    logger.info(f"   • Skipped (already in crawledLink.txt): {skipped_crawled}")
+                    logger.info(f"   • Skipped (already in discoveredApp.json): {skipped_discovered}")
+                    logger.info(f"   • New unique apps added: {new_apps_count}")
+
+                    uncrawled_final = len([a for a in self.discovered_apps if not a.get('crawled', False)])
+
+                logger.info(f"✓ Discovery complete: {uncrawled_final} uncrawled apps ready")
+                self.file_manager.save_discovered_apps(self.discovered_apps)
+                return uncrawled_final > 0
+            except Exception as e:
+                logger.error(f"Discovery error: {e}", exc_info=True)
                 return False
-            logger.info("✓ Loaded Zapier homepage")
-            self.browser.scroll_to_bottom(pause_time=0.5)
-            logger.info("✓ Scrolled to load dynamic content")
-            
-            # Helper to normalize URLs for consistent comparison
-            def normalize_url(url):
-                """Normalize URL for consistent comparison"""
-                if not url:
-                    return ''
-                url = url.strip().rstrip('/')
-                if url.startswith('http://'):
-                    url = 'https://' + url[7:]
-                return url.lower()
-            
-            # Helper to count NEW apps (not in crawledLink.txt and not in discoveredApp.json)
-            def count_new_apps(app_links_list):
-                crawled_normalized = {normalize_url(u) for u in crawled_links}
-                existing_normalized = {normalize_url(a['app_url']) for a in self.discovered_apps}
-                new_count = 0
-                for url, name in app_links_list:
-                    url_normalized = normalize_url(url)
-                    if url_normalized not in crawled_normalized and url_normalized not in existing_normalized:
-                        new_count += 1
-                return new_count
-            
-            # Keep clicking 'Load more' until we find enough NEW apps or no more button
-            click_count = 0
-            max_clicks = 100  # Safety limit
-            while click_count < max_clicks:
-                # Check for shutdown request
-                if _shutdown_requested:
-                    logger.warning("Shutdown requested, stopping discovery...")
-                    break
-                    
-                app_links = self._extract_app_links()
-                new_apps_available = count_new_apps(app_links)
-                total_needed = self.target_count - len(uncrawled_in_json)
                 
-                logger.info(f"Found {len(app_links)} total apps, {new_apps_available} NEW (need {total_needed} more)")
-                
-                # Check if we have enough NEW apps
-                if new_apps_available >= total_needed:
-                    logger.info(f"✓ Found enough NEW apps ({new_apps_available} >= {total_needed})")
-                    break
-                
-                # Try to load more
-                try:
-                    load_more_locator = self.browser.page.locator("//button[.//span[contains(text(), 'Load more')]]").first
-                    if not load_more_locator or not load_more_locator.is_visible():
-                        logger.info("✓ No more 'Load more' button found - reached end of available apps")
-                        break
-                    
-                    click_count += 1
-                    logger.info(f"📌 Clicking 'Load more' (click #{click_count}) to find more NEW apps...")
-                    load_more_locator.scroll_into_view_if_needed()
-                    load_more_locator.click()
-                    self.browser.page.wait_for_load_state("networkidle", timeout=10000)
-                    time.sleep(1)
-                    self.browser.scroll_to_bottom(pause_time=0.5)
-                except Exception as e:
-                    logger.warning(f"Load more failed: {e}")
-                    break
+                uncrawled_final = len([a for a in self.discovered_apps if not a.get('crawled', False)])
             
-            # After all apps are loaded, extract and add NEW apps to discovered_apps
-            app_links = self._extract_app_links()
-            logger.info(f"Found {len(app_links)} total app links on homepage (final)")
-            
-            # === DUPLICATE FILTERING ===
-            # Create normalized URL sets for efficient lookup (reusing normalize_url from above)
-            crawled_links_normalized = {normalize_url(u) for u in crawled_links}
-            existing_urls_normalized = {normalize_url(a['app_url']) for a in self.discovered_apps}
-            
-            new_apps_count = 0
-            skipped_crawled = 0
-            skipped_discovered = 0
-            
-            logger.info("🔍 Filtering duplicates...")
-            
-            for app_url, app_name in app_links:
-                app_url_normalized = normalize_url(app_url)
-                
-                # Check 1: Skip if already in crawledLink.txt (main duplicate filter)
-                if app_url_normalized in crawled_links_normalized:
-                    skipped_crawled += 1
-                    continue
-                
-                # Check 2: Skip if already in discoveredApp.json
-                if app_url_normalized in existing_urls_normalized:
-                    skipped_discovered += 1
-                    continue
-                
-                # This is a NEW unique app - add to discoveredApp.json
-                app_data = {
-                    'app_name': app_name,
-                    'app_url': app_url,
-                    'discovered_at': datetime.now().isoformat(),
-                    'crawled': False,
-                    'last_crawl_attempt': None,
-                    'crawl_error': None
-                }
-                self.discovered_apps.append(app_data)
-                existing_urls_normalized.add(app_url_normalized)  # Add to set to prevent duplicates within this batch
-                new_apps_count += 1
-                logger.info(f"  → Added NEW: {app_name}")
-                
-                # Stop when we have enough uncrawled apps total
-                uncrawled_total = len([a for a in self.discovered_apps if not a.get('crawled', False)])
-                if uncrawled_total >= self.target_count:
-                    logger.info(f"✓ Reached target: {uncrawled_total} uncrawled apps")
-                    break
-            
-            # Log filtering statistics
-            logger.info(f"📊 Duplicate filtering stats:")
-            logger.info(f"   • Skipped (already in crawledLink.txt): {skipped_crawled}")
-            logger.info(f"   • Skipped (already in discoveredApp.json): {skipped_discovered}")
-            logger.info(f"   • New unique apps added: {new_apps_count}")
-            
-            uncrawled_final = len([a for a in self.discovered_apps if not a.get('crawled', False)])
-            logger.info(f"✓ Discovery complete: {new_apps_count} new apps added, {uncrawled_final} uncrawled total")
+            logger.info(f"✓ Discovery complete: {uncrawled_final} uncrawled apps ready")
             self.file_manager.save_discovered_apps(self.discovered_apps)
             return uncrawled_final > 0
         except Exception as e:
@@ -1046,6 +1060,177 @@ class UnifiedCrawlPhase:
         except Exception as e:
             return []
     
+    def _extract_category_urls(self) -> List[tuple]:
+        """Extract all category page URLs from sidebar by clicking to expand each category"""
+        logger = logging.getLogger(__name__)
+        category_urls = []
+        seen_urls = set()
+        
+        try:
+            # Find all category buttons (they have aria-label and role="button")
+            # These are the collapsible category headers like "Artificial Intelligence", "Marketing", etc.
+            category_buttons = self.browser.page.locator("div[aria-label][role='button'][data-testid='pagenavigation-nestedfirstrow']").all()
+            
+            if not category_buttons:
+                # Fallback: try alternative selector
+                category_buttons = self.browser.page.locator("div._row_1ubx8_12[aria-label][role='button']").all()
+            
+            logger.info(f"Found {len(category_buttons)} category buttons to expand")
+            
+            # Click each category button to reveal hidden "All X" links
+            for btn in category_buttons:
+                try:
+                    # Click to expand
+                    btn.click()
+                    time.sleep(0.3)  # Brief wait for animation
+                except:
+                    continue
+            
+            time.sleep(0.5)  # Wait for all menus to expand
+            
+            # Now extract the "All X" category links that are revealed
+            category_links = self.browser.page.locator("a[href*='/apps/categories/']").all()
+            
+            for link in category_links:
+                try:
+                    href = link.get_attribute('href')
+                    text = link.inner_text().strip()
+                    
+                    # Ensure URL is absolute
+                    if href and not href.startswith('http'):
+                        href = f"https://zapier.com{href}"
+                    
+                    # Only get "All X" links (main category pages)
+                    if href and href not in seen_urls and text.startswith('All '):
+                        seen_urls.add(href)
+                        category_name = text.replace('All ', '')
+                        category_urls.append((href, category_name))
+                        
+                except:
+                    continue
+            
+            logger.info(f"Found {len(category_urls)} category pages")
+            return category_urls
+            
+        except Exception as e:
+            logger.warning(f"Category extraction error: {e}")
+            return []
+    
+    def _discover_from_categories(self, crawled_links: set, existing_urls_normalized: set) -> List[Dict]:
+        """Discover apps by visiting each category page"""
+        logger = logging.getLogger(__name__)
+        new_apps = []
+        
+        # Helper to normalize URLs
+        def normalize_url(url):
+            if not url:
+                return ''
+            url = url.strip().rstrip('/')
+            if url.startswith('http://'):
+                url = 'https://' + url[7:]
+            return url.lower()
+        
+        crawled_normalized = {normalize_url(u) for u in crawled_links}
+        
+        try:
+            # First, go to main page to extract category URLs
+            if not self.browser.get_page(self.ZAPIER_HOME):
+                logger.error("Failed to load Zapier homepage for category extraction")
+                return new_apps
+            
+            time.sleep(2)
+            
+            # Extract category URLs
+            category_urls = self._extract_category_urls()
+            
+            if not category_urls:
+                logger.warning("No category URLs found")
+                return new_apps
+            
+            logger.info(f"🗂️ Exploring {len(category_urls)} categories for more apps...")
+            
+            for cat_url, cat_name in category_urls:
+                # Check for shutdown request
+                if _shutdown_requested:
+                    logger.warning("Shutdown requested, stopping category discovery...")
+                    break
+                
+                # Check if we have enough apps
+                uncrawled_count = len([a for a in self.discovered_apps if not a.get('crawled', False)])
+                if uncrawled_count >= self.target_count:
+                    logger.info(f"✓ Reached target ({uncrawled_count} >= {self.target_count}), stopping category discovery")
+                    break
+                
+                logger.info(f"\n📁 Category: {cat_name}")
+                
+                self.delay.wait()
+                if not self.browser.get_page(cat_url):
+                    logger.warning(f"  ✗ Failed to load category: {cat_name}")
+                    continue
+                
+                time.sleep(2)
+                self.browser.scroll_to_bottom(pause_time=0.5)
+                
+                # Click "Load more" to load all apps in this category
+                click_count = 0
+                max_clicks = 50  # Safety limit per category
+                while click_count < max_clicks:
+                    try:
+                        load_more = self.browser.page.locator("//button[.//span[contains(text(), 'Load more')]]").first
+                        if not load_more or not load_more.is_visible():
+                            break
+                        
+                        click_count += 1
+                        load_more.scroll_into_view_if_needed()
+                        load_more.click()
+                        self.browser.page.wait_for_load_state("networkidle", timeout=10000)
+                        time.sleep(1)
+                    except:
+                        break
+                
+                # Extract apps from this category
+                app_links = self._extract_app_links()
+                
+                category_new_count = 0
+                for app_url, app_name in app_links:
+                    app_url_normalized = normalize_url(app_url)
+                    
+                    # Skip if already crawled or discovered
+                    if app_url_normalized in crawled_normalized:
+                        continue
+                    if app_url_normalized in existing_urls_normalized:
+                        continue
+                    
+                    # New unique app
+                    app_data = {
+                        'app_name': app_name,
+                        'app_url': app_url,
+                        'discovered_at': datetime.now().isoformat(),
+                        'crawled': False,
+                        'last_crawl_attempt': None,
+                        'crawl_error': None
+                    }
+                    self.discovered_apps.append(app_data)
+                    existing_urls_normalized.add(app_url_normalized)
+                    new_apps.append(app_data)
+                    category_new_count += 1
+                    
+                    # Check target
+                    uncrawled_count = len([a for a in self.discovered_apps if not a.get('crawled', False)])
+                    if uncrawled_count >= self.target_count:
+                        break
+                
+                logger.info(f"  → Found {len(app_links)} apps, {category_new_count} NEW")
+                
+                # Save progress after each category
+                self.file_manager.save_discovered_apps(self.discovered_apps)
+            
+            return new_apps
+            
+        except Exception as e:
+            logger.error(f"Category discovery error: {e}", exc_info=True)
+            return new_apps
+
     def _crawling_phase(self, apps_to_crawl: List[Dict]) -> bool:
         """Crawl discovered apps"""
         logger = logging.getLogger(__name__)
@@ -1096,27 +1281,33 @@ class UnifiedCrawlPhase:
                     logger.info(f"  1️⃣ Saved batch to output folder: {batch_key}")
                     
                     # Action 2: Save to Google Sheets
+                    sheets_success = True
                     if self.sheets_manager:
                         if self.sheets_manager.write_results(batch_results):
                             logger.info(f"  2️⃣ Uploaded {len(batch_results)} rows to Google Sheets")
                         else:
-                            logger.warning(f"  2️⃣ Failed to upload to Google Sheets")
+                            logger.warning(f"  2️⃣ Failed to upload to Google Sheets - skipping crawledLink.txt update to stay in sync")
+                            sheets_success = False
                     else:
                         logger.info(f"  2️⃣ Google Sheets not configured - skipped")
                     
-                    # Action 3: Update crawledLink.txt with successfully crawled URLs
-                    batch_app_urls = [app.get('app_url', '') for app in batch_successful_apps if app.get('app_url')]
-                    if batch_app_urls:
-                        self.file_manager.add_crawled_links_batch(batch_app_urls)
-                        logger.info(f"  3️⃣ Added {len(batch_app_urls)} URLs to crawledLink.txt")
-                    
-                    # Action 4: Update status as crawled for successful apps only
-                    for app in batch_successful_apps:
-                        app['crawled'] = True
-                    self.file_manager.save_discovered_apps(self.discovered_apps)
-                    logger.info(f"  4️⃣ Updated discoveredApp.json - marked {len(batch_successful_apps)} apps as crawled")
-                    
-                    logger.info(f"✓ Batch {batch_num} all 4 actions completed successfully")
+                    # Only proceed with Actions 3 & 4 if Google Sheets succeeded (or not configured)
+                    if sheets_success:
+                        # Action 3: Update crawledLink.txt with successfully crawled URLs
+                        batch_app_urls = [app.get('app_url', '') for app in batch_successful_apps if app.get('app_url')]
+                        if batch_app_urls:
+                            self.file_manager.add_crawled_links_batch(batch_app_urls)
+                            logger.info(f"  3️⃣ Added {len(batch_app_urls)} URLs to crawledLink.txt")
+                        
+                        # Action 4: Update status as crawled for successful apps only
+                        for app in batch_successful_apps:
+                            app['crawled'] = True
+                        self.file_manager.save_discovered_apps(self.discovered_apps)
+                        logger.info(f"  4️⃣ Updated discoveredApp.json - marked {len(batch_successful_apps)} apps as crawled")
+                        
+                        logger.info(f"✓ Batch {batch_num} all 4 actions completed successfully")
+                    else:
+                        logger.warning(f"⚠ Batch {batch_num} saved to output only - will retry Google Sheets in next run")
                     
                     total_results.extend(batch_results)
                     
@@ -1270,7 +1461,7 @@ class UnifiedCrawlPhase:
                                 break
                     except:
                         pass
-            
+
             # Last resort: meta description (may have generic text but better than nothing)
             if not description:
                 try:
@@ -1281,10 +1472,15 @@ class UnifiedCrawlPhase:
                         description = desc_text[:500]
                 except:
                     pass
-            
+
+            # If still no description, use provided one for Zotabox
             if not description:
-                logger.warning("    ✗ No description found")
-                return None
+                if app_url.strip().lower().startswith("https://zapier.com/apps/zotabox"):
+                    description = "Zotabox Marketing Tools."
+                    logger.info("    ✓ Used provided description for Zotabox")
+                else:
+                    logger.warning("    ✗ No description found")
+                    return None
             
             # Only extract optional fields if core fields are present
             tool_data = {
